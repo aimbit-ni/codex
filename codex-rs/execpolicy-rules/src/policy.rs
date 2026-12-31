@@ -52,7 +52,15 @@ impl RequirementsExecPolicy {
                 entries.push(format!("{program}:{rule:?}"));
             }
         }
+        for (name, paths) in self.policy.host_executables() {
+            entries.push(format!("host_exe:{name}:{paths:?}"));
+        }
         entries.sort();
+        // Preserve network rule ordering because later rules override earlier
+        // rules for the same host.
+        for network_rule in self.policy.network_rules() {
+            entries.push(format!("network:{network_rule:?}"));
+        }
         entries
     }
 }
@@ -251,9 +259,18 @@ impl Policy {
         }
         let (_, required_denials) = managed.compiled_network_domains();
         let (_, snapshot_denials) = self.compiled_network_domains();
+        let managed_network_rules = managed.network_rules();
+        let snapshot_network_rules = self.network_rules();
         required_denials
             .iter()
             .all(|host| snapshot_denials.contains(host))
+            && managed_network_rules.iter().all(|rule| {
+                let required =
+                    effective_network_decision(managed_network_rules, &rule.host, rule.protocol);
+                let actual =
+                    effective_network_decision(snapshot_network_rules, &rule.host, rule.protocol);
+                actual >= required
+            })
     }
 
     fn contains_prefix_rule(&self, program: &str, rule: &RuleRef) -> bool {
@@ -463,12 +480,21 @@ impl Policy {
             return Vec::new();
         };
 
-        let basename_command = std::iter::once(basename)
+        let basename_command = std::iter::once(basename.clone())
             .chain(cmd.iter().skip(1).cloned())
             .collect::<Vec<_>>();
         rules
             .iter()
-            .filter_map(|rule| rule.matches(&basename_command))
+            .filter_map(|rule| {
+                let candidate_command = if executable_lookup_key(rule.program()) == basename {
+                    std::iter::once(rule.program().to_string())
+                        .chain(cmd.iter().skip(1).cloned())
+                        .collect::<Vec<_>>()
+                } else {
+                    basename_command.clone()
+                };
+                rule.matches(&candidate_command)
+            })
             .map(|rule_match| rule_match.with_resolved_program(&program))
             .collect()
     }
@@ -481,9 +507,21 @@ impl Policy {
             return None;
         }
         let mut rules = self.candidates(&basename);
+        if let Some(raw_name) = path.as_path().file_name().and_then(|name| name.to_str())
+            && raw_name != basename
+        {
+            for candidate in self.candidates(raw_name) {
+                if !rules
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, candidate))
+                {
+                    rules.push(candidate);
+                }
+            }
+        }
         // Canonical rules can use a different name, whose declaration also restricts the path.
         rules.retain(|rule| {
-            rule.program() == basename.as_str()
+            executable_lookup_key(rule.program()) == basename
                 || self
                     .host_executables_by_name
                     .get(&executable_lookup_key(rule.program()))
@@ -552,6 +590,18 @@ fn can_weaken_fallback(exact: &RuleRef, fallback: &RuleRef, path_rules: &[RuleRe
                 })
             })
     })
+}
+
+fn effective_network_decision(
+    rules: &[NetworkRule],
+    host: &str,
+    protocol: NetworkRuleProtocol,
+) -> Decision {
+    rules
+        .iter()
+        .rev()
+        .find(|rule| rule.host == host && rule.protocol == protocol)
+        .map_or(Decision::Allow, |rule| rule.decision)
 }
 
 fn upsert_domain(entries: &mut Vec<String>, host: &str) {

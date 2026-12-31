@@ -168,15 +168,20 @@ pub struct NetworkRule {
 
 /// Normalize a host for matching, dropping a port and IPv6 brackets when present.
 pub fn normalize_network_rule_host(raw: &str) -> Result<String> {
-    let mut host = raw.trim();
+    let mut host = raw.trim().trim_end_matches('.');
     if host.is_empty() {
         return Err(Error::InvalidRule(
             "network_rule host cannot be empty".to_string(),
         ));
     }
-    if host.contains("://") || host.contains('/') || host.contains('?') || host.contains('#') {
+    if host.contains("://")
+        || host.contains('/')
+        || host.contains('?')
+        || host.contains('#')
+        || host.contains('@')
+    {
         return Err(Error::InvalidRule(
-            "network_rule host must be a hostname or IP literal (without scheme or path)"
+            "network_rule host must be a hostname or IP literal (without scheme, userinfo, or path)"
                 .to_string(),
         ));
     }

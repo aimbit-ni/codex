@@ -34,11 +34,7 @@ impl ExecPolicyManager {
         let destination = stack.requirements().exec_policy.as_deref();
         let compatible = match (snapshot.source_requirements.as_deref(), destination) {
             (None, None) => true,
-            (Some(source), Some(target)) => {
-                source == target
-                    && source.as_ref().network_rules() == target.as_ref().network_rules()
-                    && source.as_ref().host_executables() == target.as_ref().host_executables()
-            }
+            (Some(source), Some(target)) => source == target,
             _ => false,
         };
         if !compatible {
