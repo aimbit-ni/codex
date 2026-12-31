@@ -2,6 +2,7 @@ use super::effective_file_system_sandbox_policy;
 use super::intersect_permission_profiles_with_context;
 use super::materialize_additional_permissions_with_context;
 use super::merge_file_system_policy_with_additional_permissions;
+use super::merge_permission_profiles;
 use super::normalize_additional_permissions;
 use super::normalize_additional_permissions_with_context;
 use super::should_require_platform_sandbox;
@@ -1398,5 +1399,103 @@ fn effective_file_system_sandbox_policy_merges_additional_write_roots() {
             missing_path_behavior: None,
         }),
         true
+    );
+}
+
+#[test]
+fn intersect_permission_profiles_preserves_brace_and_escaped_deny_globs() {
+    use FileSystemAccessMode::Deny;
+    use FileSystemAccessMode::Write;
+
+    for (cwd_uri, grant_uri, pattern) in [
+        (
+            "file:///workspace",
+            "file:///workspace/secrets",
+            "/workspace/{secrets,keys}/.env",
+        ),
+        (
+            "file:///workspace",
+            "file:///workspace/foobar",
+            "/workspace/foo{bar,baz}/.env",
+        ),
+        (
+            "file:///workspace",
+            "file:///workspace/secrets",
+            r"/workspace/sec\rets/.env",
+        ),
+        (
+            "file:///C:/workspace",
+            "file:///C:/workspace/secrets",
+            r"C:\workspace\{secrets,keys}\.env",
+        ),
+    ] {
+        let cwd = PathUri::parse(cwd_uri).expect("cwd URI");
+        let grant_path = PathUri::parse(grant_uri).expect("grant URI");
+        let workspace_roots = [cwd.clone()];
+        let context = FileSystemSandboxPolicyContext {
+            cwd: &cwd,
+            workspace_roots: &workspace_roots,
+            user_home_dir: None,
+            temporary_directories: None,
+        };
+        let grant_entry =
+            FileSystemSandboxEntry::new(FileSystemPath::Path { path: grant_path }, Write);
+        let deny_entry = FileSystemSandboxEntry::new(
+            FileSystemPath::GlobPattern {
+                pattern: pattern.to_string(),
+            },
+            Deny,
+        );
+        let profile = |entries| PermissionProfile {
+            file_system: Some(FileSystemPermissions {
+                entries,
+                glob_scan_max_depth: None,
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            intersect_permission_profiles_with_context(
+                profile(vec![grant_entry.clone(), deny_entry.clone()]),
+                profile(vec![grant_entry.clone()]),
+                &context,
+            ),
+            profile(vec![grant_entry, deny_entry]),
+            "deny glob should survive for {pattern}",
+        );
+    }
+}
+
+#[test]
+fn merge_permission_profiles_preserves_explicit_network_false() {
+    let disabled = PermissionProfile {
+        network: Some(NetworkPermissions {
+            enabled: Some(false),
+        }),
+        file_system: None,
+    };
+    let enabled = PermissionProfile {
+        network: Some(NetworkPermissions {
+            enabled: Some(true),
+        }),
+        file_system: None,
+    };
+    let empty = PermissionProfile::default();
+
+    assert_eq!(
+        merge_permission_profiles(Some(&disabled), Some(&disabled)),
+        Some(disabled.clone())
+    );
+    assert_eq!(
+        merge_permission_profiles(Some(&disabled), Some(&empty)),
+        merge_permission_profiles(Some(&disabled), /*permissions*/ None)
+    );
+    assert_eq!(
+        merge_permission_profiles(Some(&empty), Some(&disabled)),
+        Some(disabled.clone())
+    );
+    assert_eq!(
+        merge_permission_profiles(Some(&disabled), Some(&enabled)),
+        Some(enabled)
     );
 }
