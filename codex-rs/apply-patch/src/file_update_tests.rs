@@ -276,3 +276,122 @@ g
 "#
     );
 }
+
+#[tokio::test]
+async fn test_unified_diff_pure_addition_after_change_context() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("context_insert.txt");
+    fs::write(&path, "fn first()\nbody1\nfn second()\nbody2\n").unwrap();
+
+    let patch = wrap_patch(&format!(
+        r#"*** Update File: {}
+@@ fn first()
++inserted_after_first"#,
+        path.display()
+    ));
+
+    let parsed = parse_patch(&patch).unwrap();
+    let chunks = match parsed.hunks.as_slice() {
+        [Hunk::UpdateFile { chunks, .. }] => chunks,
+        _ => panic!("Expected a single UpdateFile hunk"),
+    };
+
+    let path_uri = PathUri::from_host_native_path(&path).expect("absolute test path");
+    let diff =
+        unified_diff_from_chunks(&path_uri, chunks, LOCAL_FS.as_ref(), /*sandbox*/ None)
+            .await
+            .unwrap();
+    assert_eq!(
+        diff.content,
+        "fn first()\ninserted_after_first\nbody1\nfn second()\nbody2\n"
+    );
+}
+
+#[tokio::test]
+async fn test_unified_diff_rejects_unmatched_trailing_blank_line_sentinel() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("no_blank.txt");
+    fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+
+    let path_uri = PathUri::from_host_native_path(&path).expect("absolute test path");
+
+    // Single blank line with `*** End of File` must not strip to empty and prepend at line 0.
+    let eof_patch = wrap_patch(&format!(
+        "*** Update File: {}\n@@\n \n+appended_at_eof\n*** End of File",
+        path.display()
+    ));
+    let parsed = parse_patch(&eof_patch).unwrap();
+    let chunks = match parsed.hunks.as_slice() {
+        [Hunk::UpdateFile { chunks, .. }] => chunks,
+        _ => panic!("Expected a single UpdateFile hunk"),
+    };
+    let err = unified_diff_from_chunks(&path_uri, chunks, LOCAL_FS.as_ref(), /*sandbox*/ None)
+        .await
+        .expect_err("single blank line must not prepend at line 0");
+    assert!(matches!(err, ApplyPatchError::ComputeReplacements(_)));
+
+    // Mid-file trailing blank line must not be silently dropped when not matching EOF.
+    let mid_patch = wrap_patch(&format!(
+        "*** Update File: {}\n@@\n alpha\n \n+inserted_in_middle",
+        path.display()
+    ));
+    let parsed = parse_patch(&mid_patch).unwrap();
+    let chunks = match parsed.hunks.as_slice() {
+        [Hunk::UpdateFile { chunks, .. }] => chunks,
+        _ => panic!("Expected a single UpdateFile hunk"),
+    };
+    let err = unified_diff_from_chunks(&path_uri, chunks, LOCAL_FS.as_ref(), /*sandbox*/ None)
+        .await
+        .expect_err("mid-file blank line must not disappear");
+    assert!(matches!(err, ApplyPatchError::ComputeReplacements(_)));
+}
+
+#[tokio::test]
+async fn test_unified_diff_allows_trailing_blank_line_sentinel_at_eof() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("eof_sentinel.txt");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+
+    let patch = wrap_patch(&format!(
+        "*** Update File: {}\n@@\n beta\n \n+gamma\n*** End of File",
+        path.display()
+    ));
+    let parsed = parse_patch(&patch).unwrap();
+    let chunks = match parsed.hunks.as_slice() {
+        [Hunk::UpdateFile { chunks, .. }] => chunks,
+        _ => panic!("Expected a single UpdateFile hunk"),
+    };
+
+    let path_uri = PathUri::from_host_native_path(&path).expect("absolute test path");
+    let diff =
+        unified_diff_from_chunks(&path_uri, chunks, LOCAL_FS.as_ref(), /*sandbox*/ None)
+            .await
+            .unwrap();
+    assert_eq!(diff.content, "alpha\nbeta\ngamma\n");
+}
+
+#[tokio::test]
+async fn test_unified_diff_rejects_out_of_order_context_line_indices() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("context_order.txt");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+
+    let chunk = UpdateFileChunk {
+        change_context: None,
+        old_lines: vec!["alpha".to_string(), "beta".to_string()],
+        new_lines: vec!["alpha".to_string(), "beta".to_string()],
+        context_line_indices: vec![(1, 1), (0, 0)],
+        is_end_of_file: false,
+    };
+
+    let path_uri = PathUri::from_host_native_path(&path).expect("absolute test path");
+    let err = unified_diff_from_chunks(
+        &path_uri,
+        &[chunk],
+        LOCAL_FS.as_ref(),
+        /*sandbox*/ None,
+    )
+    .await
+    .expect_err("out-of-order context indices should return an error instead of panicking");
+    assert!(matches!(err, ApplyPatchError::ComputeReplacements(_)));
+}

@@ -6,7 +6,8 @@
 /// from `start` if needed.
 ///
 /// Special cases handled defensively:
-///  • Empty `pattern` → returns `Some(start)` (no-op match)
+///  • Empty `pattern` → returns `Some(lines.len())` when `eof` is true,
+///    `Some(start)` otherwise (`None` if `start > lines.len()`)
 ///  • `pattern.len() > lines.len()` → returns `None` (cannot match, avoids
 ///    out‑of‑bounds panic that occurred pre‑2025‑04‑12)
 pub(crate) fn seek_sequence(
@@ -16,7 +17,13 @@ pub(crate) fn seek_sequence(
     eof: bool,
 ) -> Option<usize> {
     if pattern.is_empty() {
-        return Some(start);
+        return if start > lines.len() {
+            None
+        } else if eof {
+            Some(lines.len())
+        } else {
+            Some(start)
+        };
     }
 
     // When the pattern is longer than the available input there is no possible
@@ -160,5 +167,20 @@ mod tests {
             seek_sequence(&lines, &pattern, /*start*/ 0, /*eof*/ false,),
             None
         );
+    }
+
+    #[test]
+    fn test_empty_pattern_honors_eof_and_bounds() {
+        let lines = to_vec(&["a", "b"]);
+        assert_eq!(
+            seek_sequence(&lines, &[], /*start*/ 0, /*eof*/ true),
+            Some(2)
+        );
+        assert_eq!(
+            seek_sequence(&lines, &[], /*start*/ 1, /*eof*/ false),
+            Some(1)
+        );
+        assert_eq!(seek_sequence(&lines, &[], /*start*/ 3, /*eof*/ false), None);
+        assert_eq!(seek_sequence(&lines, &[], /*start*/ 3, /*eof*/ true), None);
     }
 }

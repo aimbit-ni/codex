@@ -84,7 +84,12 @@ fn compute_replacements(
         }
 
         if chunk.old_lines.is_empty() {
-            replacements.push((original_lines.len(), 0, chunk.new_lines.clone()));
+            let insertion_idx = if chunk.change_context.is_some() && !chunk.is_end_of_file {
+                line_index
+            } else {
+                original_lines.len()
+            };
+            replacements.push((insertion_idx, 0, chunk.new_lines.clone()));
             continue;
         }
 
@@ -105,20 +110,24 @@ fn compute_replacements(
 
         let mut new_slice: &[String] = &chunk.new_lines;
 
-        if found.is_none() && pattern.last().is_some_and(String::is_empty) {
+        if found.is_none() && pattern.len() > 1 && pattern.last().is_some_and(String::is_empty) {
             // Retry without the trailing empty line which represents the final
-            // newline in the file.
-            pattern = &pattern[..pattern.len() - 1];
-            if new_slice.last().is_some_and(String::is_empty) {
-                new_slice = &new_slice[..new_slice.len() - 1];
-            }
-
-            found = seek_sequence::seek_sequence(
+            // newline in the file. Only accept this match when the stripped
+            // pattern ends at EOF; otherwise a mid-file blank line would vanish.
+            let stripped_pattern = &pattern[..pattern.len() - 1];
+            if let Some(idx) = seek_sequence::seek_sequence(
                 original_lines,
-                pattern,
+                stripped_pattern,
                 line_index,
-                chunk.is_end_of_file,
-            );
+                /*eof*/ true,
+            ) && idx + stripped_pattern.len() == original_lines.len()
+            {
+                pattern = stripped_pattern;
+                if new_slice.last().is_some_and(String::is_empty) {
+                    new_slice = &new_slice[..new_slice.len() - 1];
+                }
+                found = Some(idx);
+            }
         }
 
         if let Some(start_idx) = found {
@@ -128,6 +137,11 @@ fn compute_replacements(
             let mut old_start = 0;
             let mut new_start = 0;
             for &(old_context, new_context) in &chunk.context_line_indices {
+                if old_context < old_start || new_context < new_start {
+                    return Err(ApplyPatchError::ComputeReplacements(format!(
+                        "Invalid out-of-order context line indices ({old_context}, {new_context}) in {path}"
+                    )));
+                }
                 // A trailing empty context line can be removed from `pattern`
                 // and `new_slice` above when it represents the final newline.
                 if old_context >= pattern.len() || new_context >= new_slice.len() {
