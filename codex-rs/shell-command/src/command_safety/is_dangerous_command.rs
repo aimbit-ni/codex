@@ -143,13 +143,17 @@ fn dangerous_command_match_for_exec(
             Some(DangerousCommandMatch::ForcedRm)
         }
 
-        // For sudo <cmd>, simply check <cmd>.
-        Some("sudo") => {
-            dangerous_command_match_with_depth(&command[1..], wrapper_depth + 1, platform)
-        }
+        // Unwrap sudo options and environment assignments before checking <cmd>.
+        Some("sudo") => dangerous_command_match_for_sudo(command, wrapper_depth, platform),
 
-        // Skip environment assignments before checking the command run by env.
+        // Unwrap env options and environment assignments before checking <cmd>.
         Some("env") => dangerous_command_match_for_env(command, wrapper_depth, platform),
+
+        // Unwrap POSIX command unless -v/-V only queries the command path.
+        Some("command") => dangerous_command_match_for_command(command, wrapper_depth, platform),
+
+        // Unwrap exec options before checking <cmd>.
+        Some("exec") => dangerous_command_match_for_exec_builtin(command, wrapper_depth, platform),
 
         // A trap action is shell source stored in the first operand.
         Some("trap") => dangerous_command_match_for_trap(command, wrapper_depth, platform),
@@ -157,6 +161,127 @@ fn dangerous_command_match_for_exec(
         // ── anything else ─────────────────────────────────────────────────
         _ => None,
     }
+}
+
+fn dangerous_command_match_for_sudo(
+    command: &[String],
+    wrapper_depth: usize,
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    let mut command_index = 1;
+    while let Some(argument) = command.get(command_index) {
+        if argument == "--" {
+            command_index += 1;
+            break;
+        }
+        if argument.starts_with("--")
+            && let Some((flag, _)) = argument.split_once('=')
+        {
+            if matches!(
+                flag,
+                "--user"
+                    | "--group"
+                    | "--close-from"
+                    | "--chdir"
+                    | "--chroot"
+                    | "--command-timeout"
+                    | "--other-user"
+                    | "--host"
+                    | "--prompt"
+                    | "--role"
+                    | "--type"
+                    | "--preserve-env"
+            ) {
+                command_index += 1;
+                continue;
+            }
+            break;
+        }
+        if matches!(
+            argument.as_str(),
+            "--user"
+                | "--group"
+                | "--close-from"
+                | "--chdir"
+                | "--chroot"
+                | "--command-timeout"
+                | "--other-user"
+                | "--host"
+                | "--prompt"
+                | "--role"
+                | "--type"
+                | "-u"
+                | "-g"
+                | "-C"
+                | "-D"
+                | "-R"
+                | "-T"
+                | "-U"
+                | "-p"
+                | "-r"
+                | "-t"
+        ) {
+            command_index += 2;
+            continue;
+        }
+        if matches!(
+            argument.as_str(),
+            "--askpass"
+                | "--background"
+                | "--preserve-env"
+                | "--set-home"
+                | "--login"
+                | "--reset-timestamp"
+                | "--non-interactive"
+                | "--preserve-groups"
+                | "--stdin"
+                | "--shell"
+        ) {
+            command_index += 1;
+            continue;
+        }
+        if let Some(flags) = argument
+            .strip_prefix('-')
+            .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
+        {
+            let mut chars = flags.chars();
+            let mut consumed_value = false;
+            let mut recognized = true;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'A' | 'b' | 'E' | 'H' | 'i' | 'k' | 'n' | 'P' | 'S' | 's' => {}
+                    'u' | 'g' | 'C' | 'D' | 'R' | 'T' | 'U' | 'p' | 'r' | 't' => {
+                        if chars.as_str().is_empty() {
+                            consumed_value = true;
+                        }
+                        break;
+                    }
+                    _ => {
+                        recognized = false;
+                        break;
+                    }
+                }
+            }
+            if !recognized {
+                break;
+            }
+            command_index += if consumed_value { 2 } else { 1 };
+            continue;
+        }
+        if argument
+            .split_once('=')
+            .is_some_and(|(name, _)| !name.is_empty() && !name.starts_with('-'))
+        {
+            command_index += 1;
+            continue;
+        }
+        break;
+    }
+    dangerous_command_match_with_depth(
+        command.get(command_index..).unwrap_or(&[]),
+        wrapper_depth + 1,
+        platform,
+    )
 }
 
 fn dangerous_command_match_for_env(
@@ -178,9 +303,166 @@ fn dangerous_command_match_for_env(
             command_index += 1;
             continue;
         }
+        if argument.starts_with("--")
+            && let Some((flag, value)) = argument.split_once('=')
+        {
+            match flag {
+                "--unset" | "--chdir" => {
+                    command_index += 1;
+                    continue;
+                }
+                "--split-string" => {
+                    let shell_command = vec!["sh".to_string(), "-c".to_string(), value.to_string()];
+                    return dangerous_command_match_with_depth(
+                        &shell_command,
+                        wrapper_depth + 1,
+                        platform,
+                    );
+                }
+                _ => break,
+            }
+        }
+        if matches!(argument.as_str(), "--unset" | "--chdir" | "-u" | "-C") {
+            command_index += 2;
+            continue;
+        }
+        if matches!(argument.as_str(), "--split-string" | "-S") {
+            let script = command.get(command_index + 1)?;
+            let shell_command = vec!["sh".to_string(), "-c".to_string(), script.clone()];
+            return dangerous_command_match_with_depth(&shell_command, wrapper_depth + 1, platform);
+        }
+        if let Some(flags) = argument
+            .strip_prefix('-')
+            .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
+        {
+            let mut chars = flags.chars();
+            let mut consumed_value = false;
+            let mut split_string = None;
+            let mut recognized = true;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'i' => {}
+                    'u' | 'C' => {
+                        if chars.as_str().is_empty() {
+                            consumed_value = true;
+                        }
+                        break;
+                    }
+                    'S' => {
+                        split_string = Some(if chars.as_str().is_empty() {
+                            command.get(command_index + 1)?
+                        } else {
+                            chars.as_str()
+                        });
+                        break;
+                    }
+                    _ => {
+                        recognized = false;
+                        break;
+                    }
+                }
+            }
+            if !recognized {
+                break;
+            }
+            if let Some(script) = split_string {
+                let shell_command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+                return dangerous_command_match_with_depth(
+                    &shell_command,
+                    wrapper_depth + 1,
+                    platform,
+                );
+            }
+            command_index += if consumed_value { 2 } else { 1 };
+            continue;
+        }
         break;
     }
-    dangerous_command_match_with_depth(&command[command_index..], wrapper_depth + 1, platform)
+    dangerous_command_match_with_depth(
+        command.get(command_index..).unwrap_or(&[]),
+        wrapper_depth + 1,
+        platform,
+    )
+}
+
+fn dangerous_command_match_for_command(
+    command: &[String],
+    wrapper_depth: usize,
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    let mut command_index = 1;
+    while let Some(argument) = command.get(command_index) {
+        if argument == "--" {
+            command_index += 1;
+            break;
+        }
+        if let Some(flags) = argument
+            .strip_prefix('-')
+            .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
+        {
+            if flags.contains('v') || flags.contains('V') {
+                return None;
+            }
+            if flags.bytes().all(|b| b == b'p') {
+                command_index += 1;
+                continue;
+            }
+            return None;
+        }
+        if argument.starts_with('-') && argument != "-" {
+            return None;
+        }
+        break;
+    }
+    dangerous_command_match_with_depth(
+        command.get(command_index..).unwrap_or(&[]),
+        wrapper_depth + 1,
+        platform,
+    )
+}
+
+fn dangerous_command_match_for_exec_builtin(
+    command: &[String],
+    wrapper_depth: usize,
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    let mut command_index = 1;
+    while let Some(argument) = command.get(command_index) {
+        if argument == "--" {
+            command_index += 1;
+            break;
+        }
+        if let Some(flags) = argument
+            .strip_prefix('-')
+            .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
+        {
+            let mut chars = flags.chars();
+            let mut consumed_value = false;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'c' | 'l' => {}
+                    'a' => {
+                        if chars.as_str().is_empty() {
+                            consumed_value = true;
+                        }
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            command_index += if consumed_value { 2 } else { 1 };
+            continue;
+        }
+        if argument.starts_with('-') && argument != "-" {
+            return None;
+        }
+        break;
+    }
+    dangerous_command_match_with_depth(
+        command.get(command_index..).unwrap_or(&[]),
+        wrapper_depth + 1,
+        platform,
+    )
 }
 
 fn dangerous_command_match_for_trap(
@@ -246,7 +528,34 @@ mod tests {
             vec_str(&["rm", "--force", "/tmp/example"]),
             vec_str(&["rm", "/tmp/example", "-f"]),
             vec_str(&["sudo", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["sudo", "--", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["sudo", "-u", "root", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["sudo", "-uroot", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["sudo", "--user=root", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["sudo", "-n", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["sudo", "-nH", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["sudo", "FOO=1", "rm", "-rf", "/tmp/example"]),
             vec_str(&["env", "TARGET=/tmp/example", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["env", "-u", "FOO", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["env", "-uFOO", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["env", "--unset=FOO", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["env", "-C", "/tmp", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["env", "--chdir=/tmp", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["env", "-S", "rm -rf /tmp/example"]),
+            vec_str(&["env", "--split-string=rm -rf /tmp/example"]),
+            vec_str(&["command", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["command", "-p", "--", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["exec", "rm", "-rf", "/tmp/example"]),
+            vec_str(&[
+                "exec",
+                "-c",
+                "-a",
+                "fake",
+                "--",
+                "rm",
+                "-rf",
+                "/tmp/example",
+            ]),
         ] {
             assert_eq!(
                 dangerous_command_match(&command),
@@ -307,6 +616,13 @@ mod tests {
             vec_str(&["bash", "-lc", "cmd=rm; $cmd -rf /tmp/example"]),
             vec_str(&["bash", "-lc", "if then rm -rf /tmp/example"]),
             vec_str(&["env", "TARGET=/tmp/example", "rm", "-r", "/tmp/example"]),
+            vec_str(&["env", "-u"]),
+            vec_str(&["env", "-S"]),
+            vec_str(&["sudo", "-u"]),
+            vec_str(&["command", "-v", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["command", "-V", "rm", "-rf", "/tmp/example"]),
+            vec_str(&["exec", "-a"]),
+            vec_str(&["env", "-S", "echo rm -rf /tmp/example"]),
             vec_str(&["bash", "-lc", "trap 'echo rm -rf /tmp/example' EXIT"]),
         ] {
             assert_eq!(dangerous_command_match(&command), None, "{command:?}");
