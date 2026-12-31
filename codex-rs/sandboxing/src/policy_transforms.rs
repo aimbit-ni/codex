@@ -115,6 +115,20 @@ pub fn merge_permission_profiles(
                 ) => Some(NetworkPermissions {
                     enabled: Some(true),
                 }),
+                (
+                    Some(NetworkPermissions {
+                        enabled: Some(false),
+                    }),
+                    _,
+                )
+                | (
+                    _,
+                    Some(NetworkPermissions {
+                        enabled: Some(false),
+                    }),
+                ) => Some(NetworkPermissions {
+                    enabled: Some(false),
+                }),
                 _ => None,
             };
             let file_system = match (base.file_system.as_ref(), permissions.file_system.as_ref()) {
@@ -362,7 +376,15 @@ fn glob_static_prefix_path(
     context: &FileSystemSandboxPolicyContext<'_>,
 ) -> Option<PathUri> {
     let is_windows = context.cwd.infer_path_convention() == Some(PathConvention::Windows);
-    let (prefix, wildcard_in_segment) = match pattern.find(['*', '?', '[', ']']) {
+    // Match `ReadDenyMatcher` (`globset` with `backslash_escape(!is_windows)`)
+    // and Seatbelt's brace/escape handling so deny globs are not dropped as
+    // disjoint literals during intersection.
+    let glob_index = if is_windows {
+        pattern.find(['*', '?', '[', ']', '{', '}'])
+    } else {
+        pattern.find(['*', '?', '[', ']', '{', '}', '\\'])
+    };
+    let (prefix, wildcard_in_segment) = match glob_index {
         Some(0) => return None,
         Some(index) => {
             let prefix = &pattern[..index];
