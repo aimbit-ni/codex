@@ -84,13 +84,16 @@ impl DomainPatternSet {
         if self.restricted_ip_literals.contains(&destination) {
             return true;
         }
-        // Wildcard patterns can restrict the NAT64 route itself.
-        match ip.to_canonical() {
+        let matches_ip = |addr: IpAddr| match addr {
             IpAddr::V4(ip) => {
                 self.is_match(ip.to_string()) || self.is_match(ip.to_ipv6_mapped().to_string())
             }
             IpAddr::V6(ip) => self.is_match(ip.to_string()),
-        }
+        };
+        let canonical = ip.to_canonical();
+        // Match wildcard rules against both the extracted destination and,
+        // for NAT64 addresses, the translated route itself.
+        matches_ip(destination) || (canonical != destination && matches_ip(canonical))
     }
 }
 
@@ -254,9 +257,12 @@ fn normalize_pattern(pattern: &str) -> String {
 
 pub(crate) fn is_global_wildcard_domain_pattern(pattern: &str) -> bool {
     let normalized = normalize_pattern(pattern);
-    expand_domain_pattern(&normalized)
-        .iter()
-        .any(|candidate| candidate == "*")
+    expand_domain_pattern(&normalized).iter().any(|candidate| {
+        !candidate.is_empty()
+            && candidate.bytes().all(|b| matches!(b, b'*' | b'?'))
+            && candidate.bytes().any(|b| b == b'*')
+            && candidate.bytes().filter(|b| *b == b'?').count() <= 1
+    })
 }
 
 fn expand_domain_pattern(pattern: &str) -> Vec<String> {
