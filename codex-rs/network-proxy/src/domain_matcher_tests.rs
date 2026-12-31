@@ -31,6 +31,24 @@ fn nat64_wildcards_still_restrict_the_translated_route() -> Result<()> {
 }
 
 #[test]
+fn nat64_addresses_match_embedded_ipv4_wildcard_restrictions() -> Result<()> {
+    for (pattern, nat64_ip) in [
+        ("169.254.*", "64:ff9b::169.254.169.254"),
+        ("8.8.8.*", "64:ff9b::8.8.8.8"),
+        ("10.*", "64:ff9b::10.0.0.1"),
+        ("::ffff:169.254.*", "64:ff9b::169.254.169.254"),
+    ] {
+        let denied = compile_denylist(&[pattern.into()])?;
+        assert!(denied.may_restrict_ip(), "{pattern}");
+        assert!(
+            denied.restricts_ip(nat64_ip.parse()?),
+            "{pattern} should restrict {nat64_ip}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unicode_wildcards_preserve_utf8_byte_matching() {
     for (pattern, host, expected) in [
         ("api?.com", "api1.com", true),
@@ -112,11 +130,17 @@ fn compilation_rejects_unsupported_syntax_instead_of_dropping_rules() {
             "{pattern}"
         );
     }
-    for pattern in ["*", "**.*", "[*]", "**.[*]"] {
+    for pattern in [
+        "*", "**.*", "[*]", "**.[*]", "?*", "*?", "*?*", "?*.", "?*:443",
+    ] {
         assert!(
             compile_denylist(&[pattern.to_string()]).is_err(),
             "{pattern}"
         );
+        assert!(is_global_wildcard_domain_pattern(pattern), "{pattern}");
+    }
+    for pattern in ["?*.example.com", "*.example.com", "??*"] {
+        assert!(!is_global_wildcard_domain_pattern(pattern), "{pattern}");
     }
 }
 
